@@ -1,10 +1,34 @@
+import ipaddress
+import re
+import socket
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from backend.app.config import ValidationError
 
 
-def normalize_url(url, max_length=2048):
+# One to four dot-separated parts, each decimal, octal (leading 0) or hex (0x): the legacy IPv4
+# spellings such as 2130706433, 0x7f.1 and 0177.0.0.1 that browsers and resolvers still accept.
+_NUMERIC_HOST = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+)){0,3}", re.IGNORECASE)
+
+
+def _ip_literal(hostname):
+    """Return the address a host names literally, or None for a DNS name."""
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        if not _NUMERIC_HOST.fullmatch(hostname):
+            return None
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(hostname))
+        except OSError as exc:
+            raise ValidationError("url must include a valid hostname.") from exc
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        return ip.ipv4_mapped
+    return ip
+
+
+def normalize_url(url, max_length=2048, self_host=None):
     if not isinstance(url, str) or not url.strip():
         raise ValidationError("url is required.")
 
@@ -15,32 +39,27 @@ def normalize_url(url, max_length=2048):
     parsed = urlparse(candidate)
     if parsed.scheme not in {"http", "https"}:
         raise ValidationError("url must start with http:// or https://.")
-    if not parsed.netloc:
+    try:
+        parsed.port  # raises ValueError for a port outside 0-65535
+        # .hostname drops userinfo and IPv6 brackets and lowercases, unlike splitting netloc on ":"
+        hostname = (parsed.hostname or "").rstrip(".")
+    except ValueError as exc:
+        raise ValidationError("url must include a valid hostname.") from exc
+    if not hostname:
         raise ValidationError("url must include a valid hostname.")
 
-    # SSRF Protection: Block internal and private IPv4 ranges
-    netloc = parsed.netloc.lower()
-    hostname = netloc.split(":")[0]
-
-    # Block literal localhost
-    if hostname in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+    # SSRF protection: localhost and every *.localhost name resolve to loopback (RFC 6761)
+    if hostname == "localhost" or hostname.endswith(".localhost"):
         raise ValidationError("url points to a restricted internal domain.")
 
-    # Basic rudimentary block for private/internal IPv4 address spaces
-    if (
-        hostname.startswith("10.")
-        or hostname.startswith("192.168.")
-        or hostname.startswith("169.254.")
-    ):
+    ip = _ip_literal(hostname)
+    # not is_global covers loopback, private, link-local, unspecified, reserved and 100.64.0.0/10
+    if ip is not None and (not ip.is_global or ip.is_multicast):
         raise ValidationError("url points to a restricted internal IP address.")
-    if hostname.startswith("172."):
-        # Check 172.16.0.0 - 172.31.255.255
-        try:
-            second_octet = int(hostname.split(".")[1])
-            if 16 <= second_octet <= 31:
-                raise ValidationError("url points to a restricted internal IP address.")
-        except (IndexError, ValueError):
-            pass
+
+    # A short link to this service would redirect to itself
+    if self_host and hostname == self_host.lower().rstrip("."):
+        raise ValidationError("url points back to this service.")
 
     return candidate
 

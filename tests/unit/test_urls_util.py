@@ -65,6 +65,55 @@ class TestNormalizeUrl:
         assert result == "https://172.example.com/path"
 
 
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.2/",                    # the whole 127.0.0.0/8 range is loopback
+        "http://user@127.0.0.1/",               # userinfo used to hide the host from netloc.split(":")
+        "http://user:pw@10.0.0.1:8080/",
+        "http://[::1]/",                        # bracketed IPv6 loopback
+        "http://[::ffff:127.0.0.1]/",           # IPv4-mapped IPv6 loopback
+        "http://[fd00::1]/",                    # IPv6 unique local
+        "http://2130706433/",                   # 127.0.0.1 as one integer
+        "http://0x7f.1/",                       # 127.0.0.1 in a legacy hex/short form
+        "http://0177.0.0.1/",                   # 127.0.0.1 with an octal first octet
+        "http://0.0.0.0/",
+        "http://100.64.0.1/",                   # shared address space (RFC 6598)
+        "http://169.254.169.254/latest/meta-data/",
+        "http://172.31.255.255/",
+    ])
+    def test_url_rejects_internal_ip_literals_in_any_spelling(self, url):
+        with pytest.raises(ValidationError, match="restricted internal IP address"):
+            normalize_url(url)
+
+    @pytest.mark.parametrize("url", [
+        "http://LOCALHOST/",
+        "http://localhost./",                   # trailing dot is the same name
+        "http://api.localhost:3000/",           # *.localhost resolves to loopback (RFC 6761)
+    ])
+    def test_url_rejects_localhost_names(self, url):
+        with pytest.raises(ValidationError, match="restricted internal domain"):
+            normalize_url(url)
+
+    def test_url_rejects_links_back_to_the_shortener(self):
+        with pytest.raises(ValidationError, match="points back to this service"):
+            normalize_url("https://VYBE.example/abc123", self_host="vybe.example")
+
+    def test_url_allows_other_hosts_when_self_host_is_set(self):
+        assert normalize_url("https://example.com/", self_host="vybe.example") == "https://example.com/"
+
+    @pytest.mark.parametrize("url", [
+        "https://8.8.8.8/",
+        "https://[2606:4700:4700::1111]/",
+        "https://example.com:8443/path",
+        "https://172.32.0.1/",                  # just outside 172.16.0.0/12
+    ])
+    def test_url_allows_public_hosts(self, url):
+        assert normalize_url(url) == url
+
+    def test_url_with_invalid_port_is_rejected(self):
+        with pytest.raises(ValidationError, match="valid hostname"):
+            normalize_url("http://example.com:99999/")
+
+
 class TestParseExpiration:
     def test_none_expiration(self):
         result = parse_expiration(None)

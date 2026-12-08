@@ -3,6 +3,7 @@ import logging
 from collections import namedtuple
 from typing import Any, Dict, List, Optional
 import random
+from urllib.parse import urlparse
 
 from peewee import IntegrityError
 
@@ -44,7 +45,9 @@ class UrlService:
         if not user:
             raise ValueError(f"User with id {user_id} does not exist.")
 
-        normalized_url = normalize_url(original_url)
+        base_url = self.config.get("BASE_URL")
+        self_host = urlparse(base_url).hostname if base_url else None
+        normalized_url = normalize_url(original_url, self_host=self_host)
 
         existing_urls = self.repo.get_all(
             user_id=user.id, original_url=normalized_url, is_active=True
